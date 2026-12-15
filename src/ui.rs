@@ -31,12 +31,45 @@ const VISIBLE_TRACKS: usize = 7;
 const TRACK_NAME_WIDTH: usize = 14;
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapeSide {
+    A,
+    B,
+}
+
+impl TapeSide {
+    fn index(self) -> usize {
+        match self {
+            Self::A => 0,
+            Self::B => 1,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+        }
+    }
+}
+
 pub struct AppUi {
     tracks: Vec<AudioTrack>,
     cursor: usize,
     viewport_start: usize,
     selected: Vec<bool>,
     selection_order: Vec<usize>,
+    selected_b: Vec<bool>,
+    selection_order_b: Vec<usize>,
+    active_side: TapeSide,
+    queue_cursor: usize,
     armed: bool,
     previewing: bool,
     preview_paused: bool,
@@ -47,6 +80,7 @@ pub struct AppUi {
     preview_duration_seconds: Option<u32>,
     preview_position_seconds: f64,
     capacity_warning_started: Option<Instant>,
+    side_full_prompt: Option<(TapeSide, Instant)>,
     prep_requested: bool,
     focus_changed_at: Instant,
     library_error: Option<String>,
@@ -348,9 +382,9 @@ impl QueueBrowser {
         canvas.clear();
         outline(canvas, Rect::new(18, 20, 284, 200), AMBER)?;
         fill(canvas, Rect::new(20, 22, 280, 196), PANEL)?;
-        text(canvas, 32, 32, "LOAD SAVED QUEUE", 2, PHOSPHOR)?;
+        text(canvas, 32, 32, "LOAD SAVED SESSION", 2, PHOSPHOR)?;
         if self.paths.is_empty() {
-            text(canvas, 38, 74, "NO SAVED QUEUES", 1, DIM)?;
+            text(canvas, 38, 74, "NO SAVED SESSIONS", 1, DIM)?;
         }
         for (row, path) in self
             .paths
@@ -473,7 +507,7 @@ impl QueueNameEditor {
                 AMBER,
             )?;
         } else {
-            text(canvas, 38, 80, "SAVE QUEUE", 2, PHOSPHOR)?;
+            text(canvas, 38, 80, "SAVE SESSION", 2, PHOSPHOR)?;
             text(canvas, 38, 104, "NAME", 1, CREAM)?;
             text(
                 canvas,
@@ -490,9 +524,10 @@ impl QueueNameEditor {
 }
 
 pub struct NormalizationReview {
-    pub tracks: Vec<(String, u32, bool)>,
-    pub total_seconds: u32,
-    pub capacity_seconds: u32,
+    pub sides: [Vec<(String, u32, bool)>; 2],
+    pub total_seconds: [u32; 2],
+    pub capacity_seconds: [u32; 2],
+    pub active_side: TapeSide,
     pub preview_status: String,
     pub cursor: usize,
     pub viewport_start: usize,
@@ -572,6 +607,7 @@ impl NormalizationProgress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegendContext {
     Main,
+    QueueWorkspace,
     Review,
     ProfileEditor,
 }
@@ -586,18 +622,31 @@ pub fn render_legend(canvas: &mut Canvas<Window>, context: LegendContext) -> Res
         LegendContext::Main => &[
             ("UP/DOWN/J/K", "MOVE TRACK"),
             ("SPACE", "SELECT"),
-            ("C", "CLEAR SELECTION"),
+            ("A / B", "ACTIVE TAPE SIDE"),
+            ("C", "CLEAR ACTIVE SIDE"),
             ("1-5", "CAL TONES"),
             ("P / X", "PREVIEW / STOP"),
             ("LEFT/RIGHT", "SEEK 10S"),
             ("N", "NORMALIZE"),
-            ("S / CTRL-S", "SAVE PROF/Q"),
-            ("CTRL-O", "OPEN QUEUE"),
+            ("S / CTRL-S", "SAVE PROF/SESSION"),
+            ("CTRL-O", "OPEN SESSION"),
             ("L", "LOAD PROFILE"),
             ("ENTER", "ARM PREPARE"),
-            ("W / TAB / V", "EDITOR/QUEUE"),
+            ("W / TAB / V", "EDITOR/TAPE WORKSPACE"),
+        ],
+        LegendContext::QueueWorkspace => &[
+            ("LEFT/RIGHT A/B", "SELECT SIDE"),
+            ("UP/DOWN/J/K", "NAVIGATE"),
+            ("PGUP/PGDN", "REORDER"),
+            ("SPACE/DEL", "REMOVE FROM SIDE"),
+            ("M", "MOVE TO OTHER SIDE"),
+            ("C", "CLEAR ACTIVE SIDE"),
+            ("CTRL-S", "SAVE SESSION"),
+            ("CTRL-O", "LOAD SESSION"),
+            ("TAB/V/ESC", "CLOSE WORKSPACE"),
         ],
         LegendContext::Review => &[
+            ("TAB", "SWITCH SIDE"),
             ("UP/DOWN/J/K", "MOVE TRACK"),
             ("PGUP/PGDN", "JUMP"),
             ("HOME/END", "FIRST/LAST"),
@@ -642,19 +691,24 @@ pub fn render_legend(canvas: &mut Canvas<Window>, context: LegendContext) -> Res
 
 impl NormalizationReview {
     pub fn handle_key(&mut self, key: Keycode) {
-        if self.tracks.is_empty() {
+        if key == Keycode::Tab {
+            self.active_side = self.active_side.other();
+            self.cursor = 0;
+            self.viewport_start = 0;
+            return;
+        }
+        let tracks = &self.sides[self.active_side.index()];
+        if tracks.is_empty() {
             return;
         }
         let previous_cursor = self.cursor;
         match key {
             Keycode::Up | Keycode::K => self.cursor = self.cursor.saturating_sub(1),
-            Keycode::Down | Keycode::J => {
-                self.cursor = (self.cursor + 1).min(self.tracks.len() - 1)
-            }
+            Keycode::Down | Keycode::J => self.cursor = (self.cursor + 1).min(tracks.len() - 1),
             Keycode::PageUp => self.cursor = self.cursor.saturating_sub(7),
-            Keycode::PageDown => self.cursor = (self.cursor + 7).min(self.tracks.len() - 1),
+            Keycode::PageDown => self.cursor = (self.cursor + 7).min(tracks.len() - 1),
             Keycode::Home => self.cursor = 0,
-            Keycode::End => self.cursor = self.tracks.len() - 1,
+            Keycode::End => self.cursor = tracks.len() - 1,
             _ => {}
         }
         if self.cursor != previous_cursor {
@@ -669,6 +723,10 @@ impl NormalizationReview {
 
     pub fn current_index(&self) -> usize {
         self.cursor
+    }
+
+    pub fn current_side(&self) -> TapeSide {
+        self.active_side
     }
 
     pub fn render(
@@ -697,21 +755,37 @@ impl NormalizationReview {
         if let Some(status) = test_tone_status {
             text(canvas, 14, 43, &auto_scroll_text(status, 48), 1, AMBER)?;
         } else {
-            text(canvas, 14, 43, "REVIEW TRACKS BEFORE COUNTDOWN", 1, CREAM)?;
+            let side_index = self.active_side.index();
             text(
                 canvas,
-                210,
+                14,
                 43,
-                &format!("{} TRACKS", self.tracks.len()),
+                &format!(
+                    "SIDE {} REVIEW  A {:02}:{:02}  B {:02}:{:02}",
+                    self.active_side.label(),
+                    self.total_seconds[0] / 60,
+                    self.total_seconds[0] % 60,
+                    self.total_seconds[1] / 60,
+                    self.total_seconds[1] % 60
+                ),
+                1,
+                CREAM,
+            )?;
+            text(
+                canvas,
+                247,
+                43,
+                &format!("{} TRACKS", self.sides[side_index].len()),
                 1,
                 AMBER,
             )?;
         }
 
-        let visible_end = (self.viewport_start + 7).min(self.tracks.len());
-        for (row, (name, duration, cache_hit)) in self.tracks[self.viewport_start..visible_end]
-            .iter()
-            .enumerate()
+        let side_index = self.active_side.index();
+        let tracks = &self.sides[side_index];
+        let visible_end = (self.viewport_start + 7).min(tracks.len());
+        for (row, (name, duration, cache_hit)) in
+            tracks[self.viewport_start..visible_end].iter().enumerate()
         {
             let index = self.viewport_start + row;
             let status = if profile.normalization == NormalizationMethod::None {
@@ -753,17 +827,20 @@ impl NormalizationReview {
             )?;
             text(canvas, 230, 60 + row as i32 * 17, status, 1, color)?;
         }
-        draw_scrollbar(canvas, self.tracks.len(), self.viewport_start)?;
+        draw_scrollbar(canvas, tracks.len(), self.viewport_start)?;
 
         fill(canvas, Rect::new(9, 181, 302, 26), PANEL)?;
+        let remaining =
+            self.capacity_seconds[side_index] as i64 - self.total_seconds[side_index] as i64;
         text(
             canvas,
             14,
             185,
             &format!(
-                "TOTAL {:02}:{:02}",
-                self.total_seconds / 60,
-                self.total_seconds % 60
+                "SIDE {} TOTAL {:02}:{:02}",
+                self.active_side.label(),
+                self.total_seconds[side_index] / 60,
+                self.total_seconds[side_index] % 60
             ),
             1,
             CREAM,
@@ -773,14 +850,13 @@ impl NormalizationReview {
             130,
             185,
             &format!(
-                "SIDE {:02}:{:02}",
-                self.capacity_seconds / 60,
-                self.capacity_seconds % 60
+                "LIMIT {:02}:{:02}",
+                self.capacity_seconds[side_index] / 60,
+                self.capacity_seconds[side_index] % 60
             ),
             1,
             DIM,
         )?;
-        let remaining = self.capacity_seconds as i64 - self.total_seconds as i64;
         let capacity_color = if remaining >= 0 { PHOSPHOR } else { RED };
         text(
             canvas,
@@ -795,13 +871,14 @@ impl NormalizationReview {
         text(canvas, 203, 193, "R", 1, DIM)?;
         meter(canvas, 212, 192, meter_levels.map_or(0, |levels| levels.1))?;
         text(canvas, 212, 202, "-40  -20  -6   0", 1, DIM)?;
-        text(canvas, 14, 215, "P PREVIEW", 1, AMBER)?;
-        text(canvas, 104, 215, "X STOP", 1, RED)?;
-        text(canvas, 160, 215, "ENTER NEXT", 1, AMBER)?;
+        text(canvas, 14, 215, "TAB SIDE", 1, PHOSPHOR)?;
+        text(canvas, 68, 215, "P PREVIEW", 1, AMBER)?;
+        text(canvas, 129, 215, "X STOP", 1, RED)?;
+        text(canvas, 170, 215, "ENTER NEXT", 1, AMBER)?;
         if !self.preview_status.is_empty() {
             text(
                 canvas,
-                235,
+                234,
                 215,
                 &auto_scroll_text(&self.preview_status, 12),
                 1,
@@ -1096,12 +1173,17 @@ fn cycle_counter(value: CounterMode, direction: i32) -> CounterMode {
 impl AppUi {
     pub fn new(tracks: Vec<AudioTrack>, library_error: Option<String>) -> Self {
         let selected = vec![false; tracks.len()];
+        let selected_b = vec![false; tracks.len()];
         Self {
             tracks,
             cursor: 0,
             viewport_start: 0,
             selected,
             selection_order: Vec::new(),
+            selected_b,
+            selection_order_b: Vec::new(),
+            active_side: TapeSide::A,
+            queue_cursor: 0,
             armed: false,
             previewing: false,
             preview_paused: false,
@@ -1112,6 +1194,7 @@ impl AppUi {
             preview_duration_seconds: None,
             preview_position_seconds: 0.0,
             capacity_warning_started: None,
+            side_full_prompt: None,
             prep_requested: false,
             focus_changed_at: Instant::now(),
             library_error,
@@ -1126,50 +1209,62 @@ impl AppUi {
             return;
         }
         let previous_cursor = self.cursor;
-        match key {
-            Keycode::Up | Keycode::K => {
-                self.cursor = self.cursor.saturating_sub(1);
-            }
-            Keycode::Down | Keycode::J => {
-                self.cursor = (self.cursor + 1).min(self.selected.len() - 1);
-            }
-            Keycode::PageUp => self.cursor = self.cursor.saturating_sub(VISIBLE_TRACKS),
-            Keycode::PageDown => {
-                self.cursor = (self.cursor + VISIBLE_TRACKS).min(self.tracks.len() - 1);
-            }
-            Keycode::Home => self.cursor = 0,
-            Keycode::End => self.cursor = self.tracks.len() - 1,
-            Keycode::Space => {
-                if self.selected[self.cursor] {
-                    self.queue_name = None;
-                    self.capacity_warning_started = None;
-                    self.selected[self.cursor] = false;
-                    self.selection_order.retain(|index| *index != self.cursor);
-                    self.selected_panel = self.selected.iter().any(|is_selected| *is_selected);
-                } else if let Some(track) = self.tracks.get(self.cursor) {
-                    let mut candidate_tracks = self.selected_tracks();
-                    candidate_tracks.push(track.clone());
-                    let plan = SessionPlan::from_audio_tracks(profile, &candidate_tracks);
-                    if plan.fits() {
+        if self.queue_view {
+            self.handle_queue_key(key, profile);
+        } else {
+            match key {
+                Keycode::Up | Keycode::K => {
+                    self.cursor = self.cursor.saturating_sub(1);
+                }
+                Keycode::Down | Keycode::J => {
+                    self.cursor = (self.cursor + 1).min(self.selected.len() - 1);
+                }
+                Keycode::PageUp => self.cursor = self.cursor.saturating_sub(VISIBLE_TRACKS),
+                Keycode::PageDown => {
+                    self.cursor = (self.cursor + VISIBLE_TRACKS).min(self.tracks.len() - 1);
+                }
+                Keycode::Home => self.cursor = 0,
+                Keycode::End => self.cursor = self.tracks.len() - 1,
+                Keycode::A => self.set_active_side(TapeSide::A),
+                Keycode::B => self.set_active_side(TapeSide::B),
+                Keycode::Space => {
+                    if self.active_selected()[self.cursor] {
                         self.queue_name = None;
                         self.capacity_warning_started = None;
-                        self.selected[self.cursor] = true;
-                        self.selection_order.push(self.cursor);
-                        self.selected_panel = true;
-                    } else {
-                        self.capacity_warning_started = Some(Instant::now());
+                        self.side_full_prompt = None;
+                        self.remove_track_from_active_side(self.cursor);
+                        self.selected_panel =
+                            !self.selection_order.is_empty() || !self.selection_order_b.is_empty();
+                    } else if let Some(track) = self.tracks.get(self.cursor) {
+                        let mut candidate_tracks = self.selected_tracks();
+                        candidate_tracks.push(track.clone());
+                        let plan = SessionPlan::from_audio_tracks(profile, &candidate_tracks);
+                        if plan.fits() {
+                            self.queue_name = None;
+                            self.capacity_warning_started = None;
+                            let cursor = self.cursor;
+                            self.active_selected_mut()[cursor] = true;
+                            self.active_order_mut().push(cursor);
+                            self.selected_panel = true;
+                        } else {
+                            self.capacity_warning_started = Some(Instant::now());
+                        }
+                        self.update_side_full_prompt(profile);
                     }
                 }
+                Keycode::C => {
+                    self.clear_selection();
+                }
+                Keycode::Return => {
+                    self.armed = !self.armed;
+                    self.prep_requested = true;
+                }
+                Keycode::Tab | Keycode::V => {
+                    self.queue_view = !self.queue_view;
+                    self.side_full_prompt = None;
+                }
+                _ => {}
             }
-            Keycode::C => {
-                self.clear_selection();
-            }
-            Keycode::Return => {
-                self.armed = !self.armed;
-                self.prep_requested = true;
-            }
-            Keycode::Tab | Keycode::V => self.queue_view = !self.queue_view,
-            _ => {}
         }
         if self.cursor != previous_cursor {
             self.focus_changed_at = Instant::now();
@@ -1239,16 +1334,59 @@ impl AppUi {
         self.queue_view
     }
 
+    pub fn close_queue_view(&mut self) {
+        self.queue_view = false;
+    }
+
     pub fn previewing(&self) -> bool {
         self.previewing
     }
 
     pub fn selected_tracks(&self) -> Vec<AudioTrack> {
-        self.selection_order
+        self.active_order()
             .iter()
             .filter_map(|index| self.tracks.get(*index))
             .cloned()
             .collect()
+    }
+
+    pub fn side_tracks(&self, side: TapeSide) -> Vec<AudioTrack> {
+        self.side_order(side)
+            .iter()
+            .filter_map(|index| self.tracks.get(*index))
+            .cloned()
+            .collect()
+    }
+
+    pub fn both_sides_tracks(&self) -> [Vec<AudioTrack>; 2] {
+        [self.side_tracks(TapeSide::A), self.side_tracks(TapeSide::B)]
+    }
+
+    pub fn active_side(&self) -> TapeSide {
+        self.active_side
+    }
+
+    pub fn set_active_side(&mut self, side: TapeSide) {
+        self.active_side = side;
+        self.side_full_prompt = None;
+        self.queue_cursor = 0;
+        self.selected_panel =
+            !self.selection_order.is_empty() || !self.selection_order_b.is_empty();
+    }
+
+    pub fn load_session_selection(
+        &mut self,
+        side_a_paths: &[std::path::PathBuf],
+        side_b_paths: &[std::path::PathBuf],
+    ) -> (usize, usize) {
+        let missing_a = self.load_selection_for_side(TapeSide::A, side_a_paths);
+        let missing_b = self.load_selection_for_side(TapeSide::B, side_b_paths);
+        self.set_active_side(TapeSide::A);
+        (missing_a, missing_b)
+    }
+
+    pub fn set_session_name(&mut self, path: &std::path::Path) {
+        self.set_queue_path(path);
     }
 
     pub fn reset_library(&mut self, tracks: Vec<AudioTrack>, error: Option<String>) {
@@ -1258,11 +1396,16 @@ impl AppUi {
         self.preview_position_seconds = 0.0;
         self.queue_name = None;
         self.capacity_warning_started = None;
+        self.side_full_prompt = None;
         self.tracks = tracks;
         self.cursor = 0;
         self.viewport_start = 0;
         self.selected = vec![false; self.tracks.len()];
         self.selection_order.clear();
+        self.selected_b = vec![false; self.tracks.len()];
+        self.selection_order_b.clear();
+        self.active_side = TapeSide::A;
+        self.queue_cursor = 0;
         self.selected_panel = false;
         self.armed = false;
         self.previewing = false;
@@ -1274,22 +1417,219 @@ impl AppUi {
     pub fn clear_selection(&mut self) {
         self.queue_name = None;
         self.capacity_warning_started = None;
-        if self.selected.iter().any(|&is_selected| is_selected) {
-            self.selected.fill(false);
-            self.selection_order.clear();
-            self.selected_panel = false;
+        self.side_full_prompt = None;
+        if self
+            .active_selected()
+            .iter()
+            .any(|&is_selected| is_selected)
+        {
+            self.active_selected_mut().fill(false);
+            self.active_order_mut().clear();
+            self.selected_panel =
+                !self.selection_order.is_empty() || !self.selection_order_b.is_empty();
             self.armed = false;
         }
     }
 
     pub fn load_selection(&mut self, saved_paths: &[std::path::PathBuf]) -> usize {
+        self.load_selection_for_side(self.active_side, saved_paths)
+    }
+
+    fn load_selection_for_side(
+        &mut self,
+        side: TapeSide,
+        saved_paths: &[std::path::PathBuf],
+    ) -> usize {
         self.queue_name = None;
         self.capacity_warning_started = None;
         let (selected, order, missing) = match_tracks_ordered(&self.tracks, saved_paths);
-        self.selected = selected;
-        self.selection_order = order;
-        self.selected_panel = self.selected.iter().any(|is_selected| *is_selected);
+        *self.side_selected_mut(side) = selected;
+        *self.side_order_mut(side) = order;
+        if side == self.active_side {
+            self.selected_panel =
+                !self.selection_order.is_empty() || !self.selection_order_b.is_empty();
+        }
         missing
+    }
+
+    fn active_selected(&self) -> &[bool] {
+        self.side_selected(self.active_side)
+    }
+
+    fn active_selected_mut(&mut self) -> &mut Vec<bool> {
+        self.side_selected_mut(self.active_side)
+    }
+
+    fn active_order(&self) -> &[usize] {
+        self.side_order(self.active_side)
+    }
+
+    fn active_order_mut(&mut self) -> &mut Vec<usize> {
+        self.side_order_mut(self.active_side)
+    }
+
+    fn side_selected(&self, side: TapeSide) -> &[bool] {
+        if side == TapeSide::A {
+            &self.selected
+        } else {
+            &self.selected_b
+        }
+    }
+
+    fn side_selected_mut(&mut self, side: TapeSide) -> &mut Vec<bool> {
+        if side == TapeSide::A {
+            &mut self.selected
+        } else {
+            &mut self.selected_b
+        }
+    }
+
+    fn side_order(&self, side: TapeSide) -> &[usize] {
+        if side == TapeSide::A {
+            &self.selection_order
+        } else {
+            &self.selection_order_b
+        }
+    }
+
+    fn side_order_mut(&mut self, side: TapeSide) -> &mut Vec<usize> {
+        if side == TapeSide::A {
+            &mut self.selection_order
+        } else {
+            &mut self.selection_order_b
+        }
+    }
+
+    fn remove_track_from_active_side(&mut self, track_index: usize) {
+        self.active_selected_mut()[track_index] = false;
+        self.active_order_mut()
+            .retain(|index| *index != track_index);
+    }
+
+    fn side_is_full(&self, profile: &RuntimeProfile, side: TapeSide) -> bool {
+        let side_tracks = self.side_tracks(side);
+        if side_tracks.is_empty() {
+            return false;
+        }
+        let assigned = self.side_selected(side);
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !assigned[*index])
+            .all(|(_, track)| {
+                let mut candidate = side_tracks.clone();
+                candidate.push(track.clone());
+                !SessionPlan::from_audio_tracks(profile, &candidate).fits()
+            })
+    }
+
+    fn update_side_full_prompt(&mut self, profile: &RuntimeProfile) {
+        let side = self.active_side;
+        self.side_full_prompt = if self.side_is_full(profile, side) {
+            Some((
+                side,
+                self.side_full_prompt
+                    .filter(|(prompt_side, _)| *prompt_side == side)
+                    .map_or_else(Instant::now, |(_, started)| started),
+            ))
+        } else {
+            None
+        };
+    }
+
+    fn side_full_prompt_text(&self) -> Option<(&'static str, bool)> {
+        let (side, started) = self.side_full_prompt?;
+        let message = match side {
+            TapeSide::A => "SIDE A FULL - PRESS B FOR SIDE B",
+            TapeSide::B => "SIDE B FULL - PRESS TAB TO VIEW BOTH SIDES",
+        };
+        Some((message, (started.elapsed().as_millis() / 450) % 2 == 0))
+    }
+
+    fn handle_queue_key(&mut self, key: Keycode, profile: &RuntimeProfile) {
+        let queue_len = self.active_order().len();
+        match key {
+            Keycode::A | Keycode::Left => self.set_active_side(TapeSide::A),
+            Keycode::B | Keycode::Right => self.set_active_side(TapeSide::B),
+            Keycode::Up | Keycode::K => {
+                self.queue_cursor = self.queue_cursor.saturating_sub(1);
+            }
+            Keycode::Down | Keycode::J if queue_len > 0 => {
+                self.queue_cursor = (self.queue_cursor + 1).min(queue_len - 1);
+            }
+            Keycode::PageUp if queue_len > 0 => self.reorder_queue_track(-1),
+            Keycode::PageDown if queue_len > 0 => self.reorder_queue_track(1),
+            Keycode::Home => self.queue_cursor = 0,
+            Keycode::End => self.queue_cursor = queue_len.saturating_sub(1),
+            Keycode::Space | Keycode::Delete | Keycode::Backspace if queue_len > 0 => {
+                let track_index = self.active_order()[self.queue_cursor];
+                self.remove_track_from_active_side(track_index);
+                self.queue_cursor = self
+                    .queue_cursor
+                    .min(self.active_order().len().saturating_sub(1));
+                self.queue_name = None;
+                self.selected_panel =
+                    !self.selection_order.is_empty() || !self.selection_order_b.is_empty();
+            }
+            Keycode::M if queue_len > 0 => self.move_queue_track(profile),
+            Keycode::C => {
+                self.clear_selection();
+                self.queue_cursor = 0;
+            }
+            Keycode::Return => {
+                self.armed = !self.armed;
+                self.prep_requested = true;
+            }
+            Keycode::Tab | Keycode::V => self.queue_view = false,
+            _ => {}
+        }
+    }
+
+    fn move_queue_track(&mut self, profile: &RuntimeProfile) {
+        let order = self.active_order().to_vec();
+        if let Some(&track_index) = order.get(self.queue_cursor) {
+            if self.move_track_to_other_side(profile, track_index) {
+                self.queue_cursor = self
+                    .queue_cursor
+                    .min(self.active_order().len().saturating_sub(1));
+            }
+        }
+    }
+
+    fn reorder_queue_track(&mut self, direction: isize) {
+        let len = self.active_order().len();
+        let next = self.queue_cursor as isize + direction;
+        if next < 0 || next >= len as isize {
+            return;
+        }
+        let current = self.queue_cursor;
+        self.active_order_mut().swap(current, next as usize);
+        self.queue_cursor = next as usize;
+        self.queue_name = None;
+    }
+
+    fn move_track_to_other_side(&mut self, profile: &RuntimeProfile, track_index: usize) -> bool {
+        let destination = self.active_side.other();
+        let Some(track) = self.tracks.get(track_index).cloned() else {
+            return false;
+        };
+        let mut candidate = self.side_tracks(destination);
+        if !self.side_selected(destination)[track_index] {
+            candidate.push(track);
+        }
+        if !SessionPlan::from_audio_tracks(profile, &candidate).fits() {
+            self.capacity_warning_started = Some(Instant::now());
+            return false;
+        }
+        self.remove_track_from_active_side(track_index);
+        if !self.side_selected(destination)[track_index] {
+            self.side_selected_mut(destination)[track_index] = true;
+            self.side_order_mut(destination).push(track_index);
+        }
+        self.queue_name = None;
+        self.selected_panel =
+            !self.selection_order.is_empty() || !self.selection_order_b.is_empty();
+        true
     }
 
     pub fn set_queue_path(&mut self, path: &std::path::Path) {
@@ -1382,9 +1722,11 @@ impl AppUi {
             self.cursor,
             self.viewport_start,
             &self.selected,
+            &self.selected_b,
             self.focus_changed_at.elapsed(),
             self.library_error.as_deref(),
             profile,
+            self.active_side,
         )?;
         let capacity_warning =
             capacity_warning_phase(self.capacity_warning_started.map(|start| start.elapsed()));
@@ -1392,11 +1734,14 @@ impl AppUi {
             draw_selected_panel(
                 canvas,
                 &self.tracks,
-                &self.selection_order,
+                self.active_order(),
                 self.cursor,
                 self.focus_changed_at.elapsed(),
                 profile,
                 capacity_warning,
+                self.active_side,
+                self.side_tracks(TapeSide::A),
+                self.side_tracks(TapeSide::B),
             )?;
         } else {
             let preview_progress = self.preview_duration_seconds.map(|duration| {
@@ -1420,10 +1765,19 @@ impl AppUi {
         tiny_text(canvas, 60, 218, "SEL SPC", PHOSPHOR)?;
         tiny_text(canvas, 108, 218, "PLAY P", AMBER)?;
         tiny_text(canvas, 151, 218, "STOP X", RED)?;
-        tiny_text(canvas, 195, 218, "QUEUE TAB", Color::RGB(92, 148, 224))?;
+        tiny_text(canvas, 195, 218, "TAPE TAB", Color::RGB(92, 148, 224))?;
         tiny_text(canvas, 249, 218, "PREP ENT", Color::RGB(220, 104, 190))?;
         tiny_text(canvas, 290, 218, "?", Color::RGB(246, 208, 82))?;
-        if let Some(status) = self.current_status() {
+        if let Some((message, lit)) = self.side_full_prompt_text().filter(|_| !test_tone_active) {
+            let (background, foreground) = if lit {
+                (AMBER, BACKGROUND)
+            } else {
+                (PANEL, AMBER)
+            };
+            fill(canvas, Rect::new(9, 201, 302, 10), background)?;
+            let x = 160 - message.chars().count() as i32 * 3;
+            text(canvas, x, 202, message, 1, foreground)?;
+        } else if let Some(status) = self.current_status() {
             text(canvas, 14, 205, &auto_scroll_text(status, 48), 1, AMBER)?;
         }
 
@@ -1439,152 +1793,139 @@ impl AppUi {
         canvas.clear();
         outline(canvas, Rect::new(6, 6, 308, 228), DIM)?;
         fill(canvas, Rect::new(9, 9, 302, 25), PANEL)?;
-        text(canvas, 14, 13, "TRACK / QUEUE WORKSPACE", 2, PHOSPHOR)?;
-        text(canvas, 14, 43, "TRACK LIBRARY", 1, AMBER)?;
-        text(canvas, 169, 43, "SELECTED QUEUE", 1, AMBER)?;
-        fill(canvas, Rect::new(9, 51, 148, 151), PANEL)?;
-        fill(canvas, Rect::new(164, 51, 147, 151), PANEL)?;
-
-        let visible_end = (self.viewport_start + 7).min(self.tracks.len());
-        for (row, track) in self.tracks[self.viewport_start..visible_end]
-            .iter()
-            .enumerate()
-        {
-            let index = self.viewport_start + row;
-            let y = 60 + row as i32 * 17;
-            let highlighted = index == self.cursor;
-            if highlighted {
-                fill(
-                    canvas,
-                    Rect::new(11, y - 3, 144, 14),
-                    Color::RGB(42, 48, 43),
-                )?;
-            }
-            let color = if highlighted { PHOSPHOR } else { CREAM };
-            text(
-                canvas,
-                14,
-                y,
-                if self.selected[index] { "[X]" } else { "[ ]" },
-                1,
-                color,
-            )?;
-            text(canvas, 34, y, &format!("{:02}", index + 1), 1, color)?;
-            text(
-                canvas,
-                50,
-                y,
-                &track_name_text(
-                    &track.name,
-                    10,
-                    highlighted,
-                    self.focus_changed_at.elapsed(),
-                ),
-                1,
-                color,
-            )?;
-            text(
-                canvas,
-                116,
-                y,
-                &format!(
-                    "{:02}:{:02}",
-                    track.duration_seconds / 60,
-                    track.duration_seconds % 60
-                ),
-                1,
-                DIM,
-            )?;
-        }
-        draw_scrollbar_at(
-            canvas,
-            151,
-            58,
-            135,
-            2,
-            self.tracks.len(),
-            self.viewport_start,
-            7,
-        )?;
-
-        let selected_tracks: Vec<(usize, &AudioTrack)> = self
-            .selection_order
-            .iter()
-            .filter_map(|source_index| {
-                self.tracks
-                    .get(*source_index)
-                    .map(|track| (*source_index, track))
-            })
-            .collect();
-        for (row, (source_index, track)) in selected_tracks.iter().take(7).enumerate() {
-            let y = 60 + row as i32 * 17;
-            let highlighted = *source_index == self.cursor;
-            if highlighted {
-                fill(
-                    canvas,
-                    Rect::new(166, y - 3, 142, 14),
-                    Color::RGB(42, 48, 43),
-                )?;
-            }
-            let color = if highlighted { PHOSPHOR } else { CREAM };
-            text(canvas, 169, y, &format!("{:02}", row + 1), 1, color)?;
-            text(
-                canvas,
-                185,
-                y,
-                &track_name_text(
-                    &track.name,
-                    10,
-                    highlighted,
-                    self.focus_changed_at.elapsed(),
-                ),
-                1,
-                color,
-            )?;
-            text(
-                canvas,
-                251,
-                y,
-                &format!(
-                    "{:02}:{:02}",
-                    track.duration_seconds / 60,
-                    track.duration_seconds % 60
-                ),
-                1,
-                DIM,
-            )?;
-        }
-
-        let selected_audio: Vec<AudioTrack> = selected_tracks
-            .iter()
-            .map(|(_, track)| (*track).clone())
-            .collect();
-        let plan = SessionPlan::from_audio_tracks(profile, &selected_audio);
-        let total_seconds = plan.total_seconds();
-        let total_color = if plan.fits() { PHOSPHOR } else { RED };
-        text(
-            canvas,
-            169,
-            180,
-            &format!("TOTAL {:02}:{:02}", total_seconds / 60, total_seconds % 60),
-            1,
-            total_color,
-        )?;
-        draw_capacity_limit(
-            canvas,
-            169,
-            190,
-            profile,
-            capacity_warning_phase(self.capacity_warning_started.map(|start| start.elapsed())),
-        )?;
+        text(canvas, 14, 13, "TAPE WORKSPACE", 2, PHOSPHOR)?;
+        let warning =
+            capacity_warning_phase(self.capacity_warning_started.map(|start| start.elapsed()));
+        self.render_workspace_side(canvas, profile, TapeSide::A, 9, warning)?;
+        self.render_workspace_side(canvas, profile, TapeSide::B, 164, warning)?;
         if let Some(status) = self.current_status() {
             text(canvas, 14, 197, &auto_scroll_text(status, 48), 1, AMBER)?;
         }
         fill(canvas, Rect::new(9, 207, 302, 24), PANEL)?;
-        tiny_text(canvas, 16, 216, "TAB CLOSE", AMBER)?;
-        tiny_text(canvas, 82, 216, "SPACE SELECT", CREAM)?;
-        tiny_text(canvas, 153, 216, "CTRL-S SAVE", PHOSPHOR)?;
-        tiny_text(canvas, 232, 216, "CTRL-O LOAD", AMBER)?;
+        text(canvas, 14, 211, "</> SIDE", 1, AMBER)?;
+        text(canvas, 74, 211, "PGUP/PGDN ORDER", 1, CREAM)?;
+        text(canvas, 176, 211, "M MOVE", 1, PHOSPHOR)?;
+        text(canvas, 224, 211, "SPC REMOVE", 1, RED)?;
+        text(
+            canvas,
+            14,
+            222,
+            "C CLEAR  CTRL-S/O SAVE/OPEN  TAB CLOSE",
+            1,
+            DIM,
+        )?;
+        Ok(())
+    }
+
+    fn render_workspace_side(
+        &self,
+        canvas: &mut Canvas<Window>,
+        profile: &RuntimeProfile,
+        side: TapeSide,
+        x: i32,
+        warning: Option<bool>,
+    ) -> Result<(), String> {
+        const ROWS: usize = 7;
+        let active = side == self.active_side;
+        let tracks = self.side_tracks(side);
+        let header_color = if active { PHOSPHOR } else { DIM };
+        if active {
+            outline(canvas, Rect::new(x - 1, 39, 149, 154), AMBER)?;
+        }
+        text(
+            canvas,
+            x + 5,
+            43,
+            &format!("SIDE {}", side.label()),
+            1,
+            header_color,
+        )?;
+        text(
+            canvas,
+            x + 87,
+            43,
+            &format!("{:02} TRKS", tracks.len()),
+            1,
+            header_color,
+        )?;
+        fill(canvas, Rect::new(x, 51, 147, 141), PANEL)?;
+
+        if tracks.is_empty() {
+            text(canvas, x + 5, 60, "EMPTY", 1, DIM)?;
+            if active {
+                text(canvas, x + 5, 77, "ADD ON MAIN SCREEN", 1, DIM)?;
+            }
+        }
+        let start = if active {
+            self.queue_cursor
+                .saturating_sub(ROWS - 1)
+                .min(tracks.len().saturating_sub(ROWS))
+        } else {
+            0
+        };
+        for (row, track) in tracks.iter().enumerate().skip(start).take(ROWS) {
+            let y = 60 + (row - start) as i32 * 17;
+            let highlighted = active && row == self.queue_cursor;
+            if highlighted {
+                fill(
+                    canvas,
+                    Rect::new(x + 2, y - 3, 143, 14),
+                    Color::RGB(42, 48, 43),
+                )?;
+            }
+            let color = if highlighted {
+                PHOSPHOR
+            } else if active {
+                CREAM
+            } else {
+                DIM
+            };
+            text(canvas, x + 5, y, &format!("{:02}", row + 1), 1, color)?;
+            text(
+                canvas,
+                x + 21,
+                y,
+                &track_name_text(
+                    &track.name,
+                    10,
+                    highlighted,
+                    self.focus_changed_at.elapsed(),
+                ),
+                1,
+                color,
+            )?;
+            text(
+                canvas,
+                x + 87,
+                y,
+                &format!(
+                    "{:02}:{:02}",
+                    track.duration_seconds / 60,
+                    track.duration_seconds % 60
+                ),
+                1,
+                DIM,
+            )?;
+        }
+        draw_scrollbar_at(canvas, x + 141, 58, 118, 2, tracks.len(), start, ROWS)?;
+
+        let plan = SessionPlan::from_audio_tracks(profile, &tracks);
+        let total_seconds = plan.total_seconds();
+        text(
+            canvas,
+            x + 5,
+            180,
+            &format!("{:02}:{:02}", total_seconds / 60, total_seconds % 60),
+            1,
+            if plan.fits() { PHOSPHOR } else { RED },
+        )?;
+        draw_capacity_limit(
+            canvas,
+            x + 47,
+            180,
+            profile,
+            if active { warning } else { None },
+        )?;
         Ok(())
     }
 
@@ -1602,6 +1943,19 @@ impl AppUi {
         outline(canvas, Rect::new(38, 86, 244, 68), AMBER)?;
         text(canvas, 58, 102, "LOADING RECORDING", 2, PHOSPHOR)?;
         text(canvas, 85, 132, "PREPARING AUDIO AND METERS", 1, CREAM)?;
+        Ok(())
+    }
+
+    pub fn render_flip_prompt(&self, canvas: &mut Canvas<Window>) -> Result<(), String> {
+        canvas.set_draw_color(BACKGROUND);
+        canvas.clear();
+        outline(canvas, Rect::new(6, 6, 308, 228), DIM)?;
+        fill(canvas, Rect::new(9, 9, 302, 25), PANEL)?;
+        text(canvas, 14, 13, "SIDE A COMPLETE", 2, PHOSPHOR)?;
+        text(canvas, 24, 75, "STOP DECK AND FLIP THE TAPE", 2, AMBER)?;
+        text(canvas, 24, 112, "PREPARE SIDE B FOR RECORDING", 1, CREAM)?;
+        text(canvas, 24, 149, "PRESS ENTER TO START SIDE B", 1, PHOSPHOR)?;
+        text(canvas, 24, 174, "Q / ESC TO END SESSION", 1, RED)?;
         Ok(())
     }
 
@@ -2511,10 +2865,12 @@ fn draw_tracks(
     tracks: &[AudioTrack],
     cursor: usize,
     viewport_start: usize,
-    selected: &[bool],
+    selected_a: &[bool],
+    selected_b: &[bool],
     focus_elapsed: Duration,
     library_error: Option<&str>,
     profile: &RuntimeProfile,
+    active_side: TapeSide,
 ) -> Result<(), String> {
     fill(canvas, Rect::new(9, 37, 174, 170), PANEL)?;
     text(canvas, 14, 42, "TRACK QUEUE", 1, AMBER)?;
@@ -2522,7 +2878,11 @@ fn draw_tracks(
         canvas,
         103,
         42,
-        &format!("SIDE {:02}:00", profile.side_duration_minutes),
+        &format!(
+            "{} {:02}:00",
+            active_side.label(),
+            profile.side_duration_minutes
+        ),
         1,
         DIM,
     )?;
@@ -2551,13 +2911,13 @@ fn draw_tracks(
                 Color::RGB(42, 48, 43),
             )?;
         }
-        let marker = if selected[index] { "[X]" } else { "[ ]" };
+        let marker = track_side_marker(selected_a[index], selected_b[index]);
         let color = if index == cursor { PHOSPHOR } else { CREAM };
         text(canvas, 15, y, marker, 1, color)?;
-        text(canvas, 38, y, &format!("{:02}", index + 1), 1, color)?;
+        text(canvas, 41, y, &format!("{:02}", index + 1), 1, color)?;
         let display_name = track_name_text(
             &track.name,
-            TRACK_NAME_WIDTH,
+            TRACK_NAME_WIDTH.saturating_sub(1),
             index == cursor,
             focus_elapsed,
         );
@@ -2702,7 +3062,7 @@ fn draw_scrollbar(
     draw_scrollbar_at(
         canvas,
         176,
-        56,
+        59,
         144,
         2,
         track_count,
@@ -2913,9 +3273,11 @@ mod tests {
             0,
             0,
             &[false],
+            &[false],
             Duration::ZERO,
             None,
             &RuntimeProfile::default(),
+            TapeSide::A,
         )
         .unwrap();
         for y in 57..64 {
@@ -3006,6 +3368,123 @@ mod tests {
         ui.handle_key(Keycode::Space, &profile);
         assert_eq!(ui.selected_tracks().len(), 2);
         assert!(ui.selected[2]);
+    }
+
+    #[test]
+    fn sides_have_independent_selection_capacity_and_ordering() {
+        let mut profile = RuntimeProfile::default();
+        profile.side_duration_minutes = 3;
+        let mut ui = AppUi::new(tracks(4), None);
+
+        ui.handle_key(Keycode::Space, &profile);
+        ui.handle_key(Keycode::Down, &profile);
+        ui.handle_key(Keycode::Space, &profile);
+        assert_eq!(ui.side_tracks(TapeSide::A).len(), 2);
+
+        ui.handle_key(Keycode::B, &profile);
+        ui.handle_key(Keycode::Down, &profile);
+        ui.handle_key(Keycode::Space, &profile);
+        assert_eq!(ui.side_tracks(TapeSide::B).len(), 1);
+        assert_eq!(ui.side_tracks(TapeSide::A).len(), 2);
+
+        ui.handle_key(Keycode::A, &profile);
+        ui.handle_key(Keycode::Space, &profile);
+        assert_eq!(ui.side_tracks(TapeSide::A).len(), 2);
+        assert_eq!(ui.side_tracks(TapeSide::B).len(), 1);
+        ui.handle_key(Keycode::Tab, &profile);
+        ui.handle_key(Keycode::Down, &profile);
+        ui.handle_key(Keycode::PageUp, &profile);
+        assert_eq!(
+            ui.side_tracks(TapeSide::A)
+                .iter()
+                .map(|track| track.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["track-1.wav", "track-0.wav"]
+        );
+        ui.handle_key(Keycode::M, &profile);
+        assert_eq!(ui.side_tracks(TapeSide::A).len(), 1);
+        assert_eq!(ui.side_tracks(TapeSide::B).len(), 2);
+
+        ui.handle_key(Keycode::Right, &profile);
+        assert_eq!(ui.active_side(), TapeSide::B);
+        ui.handle_key(Keycode::Space, &profile);
+        assert_eq!(ui.side_tracks(TapeSide::B).len(), 1);
+        ui.handle_key(Keycode::Left, &profile);
+        assert_eq!(ui.active_side(), TapeSide::A);
+        ui.handle_key(Keycode::Tab, &profile);
+        assert!(!ui.queue_view());
+    }
+
+    #[test]
+    fn full_side_prompts_next_step_until_acted_on() {
+        let mut profile = RuntimeProfile::default();
+        profile.side_duration_minutes = 3;
+        let mut ui = AppUi::new(tracks(4), None);
+
+        ui.handle_key(Keycode::Space, &profile);
+        assert!(ui.side_full_prompt.is_none());
+        ui.handle_key(Keycode::Down, &profile);
+        ui.handle_key(Keycode::Space, &profile);
+        assert!(matches!(ui.side_full_prompt, Some((TapeSide::A, _))));
+        assert!(ui.side_full_prompt_text().unwrap().0.contains("PRESS B"));
+
+        ui.handle_key(Keycode::B, &profile);
+        assert!(ui.side_full_prompt.is_none());
+        ui.handle_key(Keycode::Space, &profile);
+        ui.handle_key(Keycode::Down, &profile);
+        ui.handle_key(Keycode::Space, &profile);
+        assert!(matches!(ui.side_full_prompt, Some((TapeSide::B, _))));
+        assert!(ui.side_full_prompt_text().unwrap().0.contains("TAB"));
+
+        ui.handle_key(Keycode::Space, &profile);
+        assert!(ui.side_full_prompt.is_none());
+        ui.handle_key(Keycode::Space, &profile);
+        assert!(ui.side_full_prompt.is_some());
+        ui.handle_key(Keycode::Tab, &profile);
+        assert!(ui.queue_view());
+        assert!(ui.side_full_prompt.is_none());
+    }
+
+    #[test]
+    fn tab_switches_review_sides_and_resets_track_focus() {
+        let mut review = NormalizationReview {
+            sides: [
+                vec![("Side A track".to_owned(), 60, false); 8],
+                vec![("Side B track".to_owned(), 60, false)],
+            ],
+            total_seconds: [480, 60],
+            capacity_seconds: [1800, 1800],
+            active_side: TapeSide::A,
+            preview_status: String::new(),
+            cursor: 0,
+            viewport_start: 0,
+            focus_changed_at: Instant::now(),
+        };
+        review.handle_key(Keycode::End);
+        assert_eq!(review.current_index(), 7);
+
+        review.handle_key(Keycode::Tab);
+        assert_eq!(review.current_side(), TapeSide::B);
+        assert_eq!(review.current_index(), 0);
+        assert_eq!(review.viewport_start, 0);
+
+        review.handle_key(Keycode::Tab);
+        assert_eq!(review.current_side(), TapeSide::A);
+        assert_eq!(review.current_index(), 0);
+    }
+
+    #[test]
+    fn same_track_can_be_assigned_to_both_sides() {
+        let profile = RuntimeProfile::default();
+        let mut ui = AppUi::new(tracks(2), None);
+        ui.handle_key(Keycode::Space, &profile);
+        ui.handle_key(Keycode::B, &profile);
+        ui.handle_key(Keycode::Space, &profile);
+
+        assert_eq!(
+            ui.side_tracks(TapeSide::A)[0].path,
+            ui.side_tracks(TapeSide::B)[0].path
+        );
     }
 
     #[test]
@@ -4231,6 +4710,15 @@ fn draw_deck_monitor(
     Ok(())
 }
 
+fn track_side_marker(side_a: bool, side_b: bool) -> &'static str {
+    match (side_a, side_b) {
+        (true, true) => "[AB]",
+        (true, false) => "[A ]",
+        (false, true) => "[ B]",
+        (false, false) => "[ ]",
+    }
+}
+
 fn draw_selected_panel(
     canvas: &mut Canvas<Window>,
     tracks: &[AudioTrack],
@@ -4239,9 +4727,19 @@ fn draw_selected_panel(
     focus_elapsed: Duration,
     profile: &RuntimeProfile,
     capacity_warning: Option<bool>,
+    active_side: TapeSide,
+    side_a_tracks: Vec<AudioTrack>,
+    side_b_tracks: Vec<AudioTrack>,
 ) -> Result<(), String> {
     fill(canvas, Rect::new(187, 37, 124, 170), PANEL)?;
-    text(canvas, 194, 42, "SELECTED", 1, AMBER)?;
+    text(
+        canvas,
+        194,
+        42,
+        &format!("SIDE {} SELECTED", active_side.label()),
+        1,
+        AMBER,
+    )?;
     canvas.set_draw_color(DIM);
     canvas.draw_line((194, 52), (305, 52))?;
     let selected_tracks: Vec<(usize, &AudioTrack)> = selection_order
@@ -4303,11 +4801,19 @@ fn draw_selected_panel(
         total_color,
     )?;
     draw_capacity_limit(canvas, 194, 181, profile, capacity_warning)?;
+    let plan_a = SessionPlan::from_audio_tracks(profile, &side_a_tracks);
+    let plan_b = SessionPlan::from_audio_tracks(profile, &side_b_tracks);
     text(
         canvas,
         194,
         193,
-        &format!("{} TRACKS", selected_tracks.len()),
+        &format!(
+            "A {:02}:{:02} B {:02}:{:02}",
+            plan_a.total_seconds() / 60,
+            plan_a.total_seconds() % 60,
+            plan_b.total_seconds() / 60,
+            plan_b.total_seconds() % 60
+        ),
         1,
         DIM,
     )?;

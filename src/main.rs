@@ -11,12 +11,12 @@ use deckprep_rs::normalize::{
     NormalizationEvent, NormalizationJob, NormalizationSettings, clean_stale_cache_files,
     normalize_track,
 };
-use deckprep_rs::queue::{list_queues, load_queue, save_queue_named};
-use deckprep_rs::session::{PrepSession, SessionTickResult};
+use deckprep_rs::queue::{list_queues, load_session_queue, save_session_queue_named};
+use deckprep_rs::session::{TapePrepSession, TapePrepTickResult};
 use deckprep_rs::tone::{TestTone, generate_test_tone};
 use deckprep_rs::ui::{
     AppUi, LegendContext, NormalizationProgress, NormalizationReview, ProfileBrowser,
-    ProfileEditor, QueueBrowser, QueueNameEditor, TrackFolderBrowser, render_legend,
+    ProfileEditor, QueueBrowser, QueueNameEditor, TapeSide, TrackFolderBrowser, render_legend,
 };
 use deckprep_rs::{
     config::{RuntimeProfile, load_startup_profile, remember_profile},
@@ -100,7 +100,7 @@ fn main() -> Result<(), String> {
     let mut track_folder_browser: Option<TrackFolderBrowser> = None;
     let mut review: Option<NormalizationReview> = None;
     let mut preparation: Option<TrackPreparation> = None;
-    let mut prep_session: Option<PrepSession> = None;
+    let mut prep_session: Option<TapePrepSession> = None;
     let mut legend: Option<LegendContext> = None;
     let mut shortcut_consumed_key = false;
 
@@ -168,6 +168,8 @@ fn main() -> Result<(), String> {
                         profile_browser = None;
                     } else if review.is_some() {
                         leave_review(&mut review, &mut player, &mut preview_meter, &mut ui)?;
+                    } else if ui.queue_view() {
+                        ui.close_queue_view();
                     } else if ui.current_status().is_some() {
                         ui.clear_normalization_status();
                     } else {
@@ -201,6 +203,8 @@ fn main() -> Result<(), String> {
                         profile_browser = None;
                     } else if review.is_some() {
                         leave_review(&mut review, &mut player, &mut preview_meter, &mut ui)?;
+                    } else if ui.queue_view() {
+                        ui.close_queue_view();
                     } else {
                         break 'running;
                     }
@@ -218,7 +222,11 @@ fn main() -> Result<(), String> {
                         && is_browser_scroll_key(key)) =>
                 {
                     if let Some(session) = prep_session.as_mut() {
-                        if key == Keycode::Return && session.is_complete() {
+                        if key == Keycode::Return && session.awaiting_flip() {
+                            if session.advance_side() {
+                                ui.set_previewing(false, false);
+                            }
+                        } else if key == Keycode::Return && session.is_complete() {
                             prep_session = None;
                             ui.set_previewing(false, false);
                         }
@@ -252,6 +260,8 @@ fn main() -> Result<(), String> {
                                 LegendContext::ProfileEditor
                             } else if review.is_some() {
                                 LegendContext::Review
+                            } else if ui.queue_view() {
+                                LegendContext::QueueWorkspace
                             } else {
                                 LegendContext::Main
                             });
@@ -307,24 +317,34 @@ fn main() -> Result<(), String> {
                         if let Some(accept) = browser.handle_key(key) {
                             if accept {
                                 if let Some(path) = browser.selected_path().map(Path::to_path_buf) {
-                                    match load_queue(&path) {
-                                        Ok(saved_paths) => {
-                                            let missing = ui.load_selection(&saved_paths);
+                                    match load_session_queue(&path) {
+                                        Ok((side_a_paths, side_b_paths)) => {
+                                            let (missing_a, missing_b) = ui.load_session_selection(
+                                                &side_a_paths,
+                                                &side_b_paths,
+                                            );
                                             ui.set_queue_path(&path);
-                                            let selected = ui.selected_tracks();
-                                            let plan =
-                                                SessionPlan::from_audio_tracks(&profile, &selected);
-                                            if !plan.fits() {
-                                                ui.set_normalization_status(format!(
-                                                    "QUEUE LOADED (OVER CAPACITY BY {}S)",
-                                                    -plan.remaining_seconds()
-                                                ));
+                                            let sides = ui.both_sides_tracks();
+                                            let plan_a =
+                                                SessionPlan::from_audio_tracks(&profile, &sides[0]);
+                                            let plan_b =
+                                                SessionPlan::from_audio_tracks(&profile, &sides[1]);
+                                            if (!sides[0].is_empty() && !plan_a.fits())
+                                                || (!sides[1].is_empty() && !plan_b.fits())
+                                            {
+                                                ui.set_normalization_status(
+                                                    "QUEUE LOADED (SIDE A/B OVER CAPACITY)",
+                                                );
                                             } else {
                                                 ui.set_normalization_status(format!(
-                                                    "QUEUE LOADED {}{}",
-                                                    saved_paths.len().saturating_sub(missing),
-                                                    if missing > 0 {
-                                                        format!(" MISSING {missing}")
+                                                    "SESSION LOADED A:{} B:{}{}",
+                                                    side_a_paths.len().saturating_sub(missing_a),
+                                                    side_b_paths.len().saturating_sub(missing_b),
+                                                    if missing_a + missing_b > 0 {
+                                                        format!(
+                                                            " MISSING {}",
+                                                            missing_a + missing_b
+                                                        )
                                                     } else {
                                                         String::new()
                                                     }
@@ -342,16 +362,17 @@ fn main() -> Result<(), String> {
                     if let Some(active_queue_editor) = queue_editor.as_mut() {
                         if let Some(save) = active_queue_editor.handle_key(key) {
                             if save {
-                                let selected = ui.selected_tracks();
-                                match save_queue_named(
+                                let sides = ui.both_sides_tracks();
+                                match save_session_queue_named(
                                     "queues",
                                     &active_queue_editor.name,
-                                    &selected,
+                                    &sides[0],
+                                    &sides[1],
                                 ) {
                                     Ok(path) => {
                                         ui.set_queue_path(&path);
                                         ui.set_normalization_status(format!(
-                                            "QUEUE SAVED {}",
+                                            "SESSION SAVED {}",
                                             path.file_name()
                                                 .and_then(|name| name.to_str())
                                                 .unwrap_or("QUEUE.JSON")
@@ -373,13 +394,19 @@ fn main() -> Result<(), String> {
                             | Keycode::PageUp
                             | Keycode::PageDown
                             | Keycode::Home
-                            | Keycode::End => {
+                            | Keycode::End
+                            | Keycode::Tab => {
                                 if let Some(active_review) = review.as_mut() {
                                     active_review.handle_key(key);
                                 }
                             }
                             Keycode::P => {
-                                let selected = ui.selected_tracks();
+                                let selected = ui.side_tracks(
+                                    review
+                                        .as_ref()
+                                        .map(NormalizationReview::current_side)
+                                        .unwrap_or(TapeSide::A),
+                                );
                                 let review_index = review
                                     .as_ref()
                                     .map(NormalizationReview::current_index)
@@ -411,12 +438,22 @@ fn main() -> Result<(), String> {
                                 }
                             }
                             Keycode::Left | Keycode::H => {
-                                if let Some(track) = ui.current_track() {
+                                let track = review.as_ref().and_then(|active_review| {
+                                    ui.side_tracks(active_review.current_side())
+                                        .get(active_review.current_index())
+                                        .cloned()
+                                });
+                                if let Some(track) = track {
                                     player.seek_by(-10.0, track.duration_seconds)?;
                                 }
                             }
                             Keycode::Right | Keycode::L => {
-                                if let Some(track) = ui.current_track() {
+                                let track = review.as_ref().and_then(|active_review| {
+                                    ui.side_tracks(active_review.current_side())
+                                        .get(active_review.current_index())
+                                        .cloned()
+                                });
+                                if let Some(track) = track {
                                     player.seek_by(10.0, track.duration_seconds)?;
                                 }
                             }
@@ -522,8 +559,8 @@ fn main() -> Result<(), String> {
                         }
                         Keycode::W => editor = Some(ProfileEditor::new(&profile)),
                         Keycode::S if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) => {
-                            if ui.selected_tracks().is_empty() {
-                                ui.set_normalization_status("QUEUE EMPTY");
+                            if ui.both_sides_tracks().iter().all(Vec::is_empty) {
+                                ui.set_normalization_status("SESSION EMPTY");
                             } else {
                                 queue_editor = Some(QueueNameEditor::new("queues"));
                             }
@@ -531,7 +568,7 @@ fn main() -> Result<(), String> {
                         Keycode::O if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) => {
                             match list_queues("queues") {
                                 Ok(paths) if paths.is_empty() => {
-                                    ui.set_normalization_status("NO SAVED QUEUES")
+                                    ui.set_normalization_status("NO SAVED SESSIONS")
                                 }
                                 Ok(paths) => queue_browser = Some(QueueBrowser::new(paths)),
                                 Err(error) => ui.set_normalization_status(error),
@@ -564,6 +601,9 @@ fn main() -> Result<(), String> {
                         Keycode::X => {
                             player.stop()?;
                             preview_meter = None;
+                        }
+                        Keycode::Left | Keycode::Right if ui.queue_view() => {
+                            ui.handle_key(key, &profile);
                         }
                         Keycode::Left => {
                             if let Some(track) = ui.current_track() {
@@ -675,10 +715,14 @@ fn main() -> Result<(), String> {
                 match result {
                     Ok(()) if task.review_after => {
                         review = Some(NormalizationReview {
-                            tracks: task.summaries,
+                            sides: [
+                                task.summaries[..task.side_a_count].to_vec(),
+                                task.summaries[task.side_a_count..].to_vec(),
+                            ],
                             total_seconds: task.total_seconds,
                             capacity_seconds: task.capacity_seconds,
                             preview_status: String::new(),
+                            active_side: TapeSide::A,
                             cursor: 0,
                             viewport_start: 0,
                             focus_changed_at: Instant::now(),
@@ -700,12 +744,13 @@ fn main() -> Result<(), String> {
             leave_review(&mut review, &mut player, &mut preview_meter, &mut ui)?;
             ui.render_recording_loading(&mut canvas, &profile)?;
             canvas.present();
-            match PrepSession::start(&ui.selected_tracks(), &profile) {
+            let sides = ui.both_sides_tracks();
+            match TapePrepSession::start_sides(&sides[0], &sides[1], &profile) {
                 Ok(session) => {
                     ui.set_normalization_status(format!(
                         "TRACKLIST {}",
                         session
-                            .tracklist_path
+                            .tracklist_path()
                             .file_name()
                             .and_then(|name| name.to_str())
                             .unwrap_or("WRITTEN")
@@ -721,12 +766,13 @@ fn main() -> Result<(), String> {
                 leave_review(&mut review, &mut player, &mut preview_meter, &mut ui)?;
                 ui.render_recording_loading(&mut canvas, &profile)?;
                 canvas.present();
-                match PrepSession::start(&ui.selected_tracks(), &profile) {
+                let sides = ui.both_sides_tracks();
+                match TapePrepSession::start_sides(&sides[0], &sides[1], &profile) {
                     Ok(session) => {
                         ui.set_normalization_status(format!(
                             "TRACKLIST {}",
                             session
-                                .tracklist_path
+                                .tracklist_path()
                                 .file_name()
                                 .and_then(|name| name.to_str())
                                 .unwrap_or("WRITTEN")
@@ -741,10 +787,14 @@ fn main() -> Result<(), String> {
         let was_test_tone = ui.test_tone_status().is_some();
         if let Some(session) = prep_session.as_mut() {
             match session.tick(&mut player, &profile) {
-                Ok(SessionTickResult::Continuing) => {
+                Ok(TapePrepTickResult::Continuing) => {
                     ui.set_previewing(player.current_path().is_some(), player.is_paused());
                 }
-                Ok(SessionTickResult::Complete) => {
+                Ok(TapePrepTickResult::FlipRequired) => {
+                    ui.set_previewing(false, false);
+                    ui.set_normalization_status("SIDE A COMPLETE - FLIP TAPE");
+                }
+                Ok(TapePrepTickResult::Complete) => {
                     ui.set_previewing(false, false);
                     ui.set_normalization_status("PREP COMPLETE");
                 }
@@ -851,8 +901,9 @@ struct TrackPreparation {
     job: NormalizationJob,
     progress: NormalizationProgress,
     summaries: Vec<(String, u32, bool)>,
-    total_seconds: u32,
-    capacity_seconds: u32,
+    total_seconds: [u32; 2],
+    capacity_seconds: [u32; 2],
+    side_a_count: usize,
     review_after: bool,
 }
 
@@ -861,18 +912,36 @@ fn start_preparation(
     profile: &RuntimeProfile,
     review_after: bool,
 ) -> Option<TrackPreparation> {
-    let selected = ui.selected_tracks();
+    let sides = if review_after {
+        ui.both_sides_tracks()
+    } else {
+        let active = ui.active_side();
+        let selected = ui.side_tracks(active);
+        match active {
+            TapeSide::A => [selected, Vec::new()],
+            TapeSide::B => [Vec::new(), selected],
+        }
+    };
+    let mut selected = sides[0].clone();
+    let side_a_count = selected.len();
+    selected.extend(sides[1].iter().cloned());
     if selected.is_empty() {
         ui.set_normalization_status("PREP BLOCKED: SELECT TRACKS");
         return None;
     }
-    let plan = SessionPlan::from_audio_tracks(profile, &selected);
-    if !plan.fits() {
-        ui.set_normalization_status(format!(
-            "PREP BLOCKED: OVER CAPACITY BY {}S",
-            -plan.remaining_seconds()
-        ));
-        return None;
+    let plans = [
+        SessionPlan::from_audio_tracks(profile, &sides[0]),
+        SessionPlan::from_audio_tracks(profile, &sides[1]),
+    ];
+    for (index, plan) in plans.iter().enumerate() {
+        if !sides[index].is_empty() && !plan.fits() {
+            ui.set_normalization_status(format!(
+                "PREP BLOCKED: SIDE {} OVER CAPACITY BY {}S",
+                if index == 0 { "A" } else { "B" },
+                -plan.remaining_seconds()
+            ));
+            return None;
+        }
     }
     let output_folder = Path::new(&profile.tracks_folder).join(&profile.normalized_folder);
     let settings = NormalizationSettings {
@@ -900,8 +969,12 @@ fn start_preparation(
         job,
         progress,
         summaries: Vec::new(),
-        total_seconds: plan.total_seconds(),
-        capacity_seconds: plan.side_capacity_seconds,
+        total_seconds: [plans[0].total_seconds(), plans[1].total_seconds()],
+        capacity_seconds: [
+            plans[0].side_capacity_seconds,
+            plans[1].side_capacity_seconds,
+        ],
+        side_a_count,
         review_after,
     })
 }
@@ -995,10 +1068,11 @@ mod tests {
         let mut ui = AppUi::new(Vec::new(), None);
         ui.set_previewing(true, false);
         let mut review = Some(NormalizationReview {
-            tracks: Vec::new(),
-            total_seconds: 0,
-            capacity_seconds: 1800,
+            sides: [Vec::new(), Vec::new()],
+            total_seconds: [0, 0],
+            capacity_seconds: [1800, 1800],
             preview_status: "PLAY".to_owned(),
+            active_side: TapeSide::A,
             cursor: 0,
             viewport_start: 0,
             focus_changed_at: Instant::now(),

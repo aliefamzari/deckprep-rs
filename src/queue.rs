@@ -13,6 +13,8 @@ pub struct SavedQueue {
     pub version: u32,
     pub created_at: String,
     pub tracks: Vec<SavedQueueTrack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_b_tracks: Vec<SavedQueueTrack>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +75,15 @@ pub fn save_queue_named(
     name: &str,
     tracks: &[AudioTrack],
 ) -> Result<PathBuf, String> {
+    save_session_queue_named(folder, name, tracks, &[])
+}
+
+pub fn save_session_queue_named(
+    folder: impl AsRef<Path>,
+    name: &str,
+    side_a: &[AudioTrack],
+    side_b: &[AudioTrack],
+) -> Result<PathBuf, String> {
     let folder = folder.as_ref();
     fs::create_dir_all(folder)
         .map_err(|error| format!("failed to create {}: {error}", folder.display()))?;
@@ -88,13 +99,8 @@ pub fn save_queue_named(
     let queue = SavedQueue {
         version: 1,
         created_at: timestamp.to_string(),
-        tracks: tracks
-            .iter()
-            .map(|track| SavedQueueTrack {
-                name: track.name.clone(),
-                path: track.path.clone(),
-            })
-            .collect(),
+        tracks: saved_tracks(side_a),
+        side_b_tracks: saved_tracks(side_b),
     };
     let contents = serde_json::to_string_pretty(&queue)
         .map_err(|error| format!("failed to serialize queue: {error}"))?;
@@ -116,12 +122,33 @@ pub fn list_queues(folder: impl AsRef<Path>) -> Result<Vec<PathBuf>, String> {
 }
 
 pub fn load_queue(path: impl AsRef<Path>) -> Result<Vec<PathBuf>, String> {
+    load_session_queue(path).map(|(side_a, _)| side_a)
+}
+
+pub fn load_session_queue(path: impl AsRef<Path>) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let path = path.as_ref();
     let contents = fs::read_to_string(&path)
         .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
     let queue: SavedQueue = serde_json::from_str(&contents)
         .map_err(|error| format!("invalid queue {}: {error}", path.display()))?;
-    Ok(queue.tracks.into_iter().map(|track| track.path).collect())
+    Ok((
+        queue.tracks.into_iter().map(|track| track.path).collect(),
+        queue
+            .side_b_tracks
+            .into_iter()
+            .map(|track| track.path)
+            .collect(),
+    ))
+}
+
+fn saved_tracks(tracks: &[AudioTrack]) -> Vec<SavedQueueTrack> {
+    tracks
+        .iter()
+        .map(|track| SavedQueueTrack {
+            name: track.name.clone(),
+            path: track.path.clone(),
+        })
+        .collect()
 }
 
 pub fn match_tracks(tracks: &[AudioTrack], saved_paths: &[PathBuf]) -> (Vec<bool>, usize) {
@@ -195,6 +222,34 @@ mod tests {
         let root = std::env::temp_dir().join("deckprep-queue-name-test");
         let path = save_queue_named(&root, "Evening / Side A", &[track("one.wav")]).unwrap();
         assert_eq!(path.file_name().unwrap(), "Evening___Side_A.json");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saves_and_loads_both_sides_and_keeps_legacy_queues_on_a() {
+        let root = std::env::temp_dir().join(format!(
+            "deckprep-session-queue-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path =
+            save_session_queue_named(&root, "two-sided", &[track("a.wav")], &[track("b.wav")])
+                .unwrap();
+        let (side_a, side_b) = load_session_queue(&path).unwrap();
+        assert_eq!(side_a, vec![PathBuf::from("tracks/a.wav")]);
+        assert_eq!(side_b, vec![PathBuf::from("tracks/b.wav")]);
+
+        let legacy_path = root.join("legacy.json");
+        fs::write(
+            &legacy_path,
+            r#"{"version":1,"created_at":"0","tracks":[{"name":"old.wav","path":"tracks/old.wav"}]}"#,
+        )
+        .unwrap();
+        let (side_a, side_b) = load_session_queue(legacy_path).unwrap();
+        assert_eq!(side_a, vec![PathBuf::from("tracks/old.wav")]);
+        assert!(side_b.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 

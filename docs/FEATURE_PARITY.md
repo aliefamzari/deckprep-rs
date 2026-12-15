@@ -21,7 +21,11 @@
 ## Recording Session
 
 - [x] Track ordering and reusable selections
-- [x] Dedicated track/queue workspace
+- [x] Independent Side A and Side B queues with per-side capacity validation
+- [x] Save/load both sides as one session; legacy single queues load into Side A
+- [x] Side-by-side normalization review and a manual tape-flip pause before Side B
+- [x] Combined tracklist export with separate side timelines
+- [x] Dedicated two-side tape workspace (Side A and Side B shown together)
 - [x] Capacity validation
 - [x] Preparation countdown and leader timing
 - [x] Sequential playback with configured track gaps

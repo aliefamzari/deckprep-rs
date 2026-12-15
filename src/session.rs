@@ -13,7 +13,7 @@ use crate::{
     meter::StereoMeter,
     normalize::{NormalizationSettings, NormalizedTrack, clean_stale_cache_files, normalize_track},
     timing::SessionPlan,
-    tracklist::write_tracklist,
+    tracklist::{write_session_tracklist, write_tracklist},
     ui::AppUi,
 };
 
@@ -56,6 +56,15 @@ pub struct PrepSession {
     pub tracklist_path: PathBuf,
     pub total_seconds: u32,
     pub phase: PrepPhase,
+    pub side_label: String,
+}
+
+struct PreparedSide {
+    plan: SessionPlan,
+    counter: TapeCounter,
+    normalized: Vec<NormalizedTrack>,
+    session_meters: Vec<StereoMeter>,
+    track_names: Vec<String>,
 }
 
 impl PrepSession {
@@ -68,6 +77,39 @@ impl PrepSession {
         profile: &RuntimeProfile,
         countdown_duration: Duration,
     ) -> Result<Self, String> {
+        Self::start_for_side(selected, profile, countdown_duration, "A")
+    }
+
+    fn start_for_side(
+        selected: &[AudioTrack],
+        profile: &RuntimeProfile,
+        countdown_duration: Duration,
+        side_label: &str,
+    ) -> Result<Self, String> {
+        let prepared = Self::prepare_side(selected, profile)?;
+        let tracklist_path = write_tracklist(
+            &prepared.plan,
+            &prepared.counter,
+            &profile.tracks_folder,
+            match profile.normalization {
+                NormalizationMethod::None => "NONE",
+                NormalizationMethod::Peak => "PEAK",
+                NormalizationMethod::Lufs => "LUFS",
+            },
+            profile.target_lufs,
+        )?;
+        Ok(Self::from_prepared(
+            prepared,
+            countdown_duration,
+            side_label,
+            tracklist_path,
+        ))
+    }
+
+    fn prepare_side(
+        selected: &[AudioTrack],
+        profile: &RuntimeProfile,
+    ) -> Result<PreparedSide, String> {
         if selected.is_empty() {
             return Err("PREP BLOCKED: SELECT TRACKS".to_owned());
         }
@@ -80,7 +122,6 @@ impl PrepSession {
         }
 
         let track_names: Vec<String> = selected.iter().map(|track| track.name.clone()).collect();
-        let total_seconds = plan.total_seconds();
         let counter = TapeCounter::from_profile(profile)?;
         let output_folder = Path::new(&profile.tracks_folder).join(&profile.normalized_folder);
         let _ = clean_stale_cache_files(&output_folder);
@@ -98,31 +139,40 @@ impl PrepSession {
             .map(|track| StereoMeter::analyze(&track.path))
             .collect::<Result<_, _>>()?;
 
-        let tracklist_path = write_tracklist(
-            &plan,
-            &counter,
-            &profile.tracks_folder,
-            match profile.normalization {
-                NormalizationMethod::None => "NONE",
-                NormalizationMethod::Peak => "PEAK",
-                NormalizationMethod::Lufs => "LUFS",
-            },
-            profile.target_lufs,
-        )?;
-
-        let deadline = Instant::now() + countdown_duration;
-        let phase = PrepPhase::Countdown { deadline };
-
-        Ok(Self {
+        Ok(PreparedSide {
             plan,
             counter,
             normalized,
             session_meters,
             track_names,
+        })
+    }
+
+    fn from_prepared(
+        prepared: PreparedSide,
+        countdown_duration: Duration,
+        side_label: &str,
+        tracklist_path: PathBuf,
+    ) -> Self {
+        let deadline = Instant::now() + countdown_duration;
+        let total_seconds = prepared.plan.total_seconds();
+        Self {
+            plan: prepared.plan,
+            counter: prepared.counter,
+            normalized: prepared.normalized,
+            session_meters: prepared.session_meters,
+            track_names: prepared.track_names,
             tracklist_path,
             total_seconds,
-            phase,
-        })
+            phase: PrepPhase::Countdown { deadline },
+            side_label: side_label.to_owned(),
+        }
+    }
+
+    fn reset_countdown(&mut self, duration: Duration) {
+        self.phase = PrepPhase::Countdown {
+            deadline: Instant::now() + duration,
+        };
     }
 
     pub fn tick(
@@ -245,7 +295,7 @@ impl PrepSession {
                 ui.render_recording(
                     canvas,
                     profile,
-                    &format!("PREP {:02}S - Q CANCEL", remaining),
+                    &format!("PREP {:02}S SIDE {} - Q CANCEL", remaining, self.side_label),
                     &self.track_names,
                     None,
                     0,
@@ -266,7 +316,10 @@ impl PrepSession {
                 ui.render_recording(
                     canvas,
                     profile,
-                    &format!("LEADER GAP {:02}S - Q CANCEL", remaining),
+                    &format!(
+                        "SIDE {} LEADER GAP {:02}S - Q CANCEL",
+                        self.side_label, remaining
+                    ),
                     &self.track_names,
                     None,
                     elapsed.as_secs() as u32,
@@ -291,7 +344,12 @@ impl PrepSession {
                 ui.render_recording(
                     canvas,
                     profile,
-                    &format!("RECORDING {}/{}", track_index + 1, self.normalized.len()),
+                    &format!(
+                        "SIDE {} RECORDING {}/{}",
+                        self.side_label,
+                        track_index + 1,
+                        self.normalized.len()
+                    ),
                     &self.track_names,
                     Some(track_index),
                     elapsed.as_secs() as u32,
@@ -318,7 +376,10 @@ impl PrepSession {
                 ui.render_recording(
                     canvas,
                     profile,
-                    &format!("TRACK GAP {:02}S - Q CANCEL", remaining),
+                    &format!(
+                        "SIDE {} TRACK GAP {:02}S - Q CANCEL",
+                        self.side_label, remaining
+                    ),
                     &self.track_names,
                     None,
                     elapsed.as_secs() as u32,
@@ -333,7 +394,7 @@ impl PrepSession {
             PrepPhase::Complete { session_start } => ui.render_recording(
                 canvas,
                 profile,
-                "PREP COMPLETE",
+                &format!("SIDE {} COMPLETE", self.side_label),
                 &self.track_names,
                 None,
                 self.total_seconds,
@@ -345,6 +406,157 @@ impl PrepSession {
                 None,
             ),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapePrepTickResult {
+    Continuing,
+    FlipRequired,
+    Complete,
+}
+
+pub struct TapePrepSession {
+    current: PrepSession,
+    next_side: Option<PrepSession>,
+    awaiting_flip: bool,
+}
+
+impl TapePrepSession {
+    pub fn start_sides(
+        side_a: &[AudioTrack],
+        side_b: &[AudioTrack],
+        profile: &RuntimeProfile,
+    ) -> Result<Self, String> {
+        if side_a.is_empty() && side_b.is_empty() {
+            return Err("PREP BLOCKED: SELECT TRACKS".to_owned());
+        }
+        let plan_a = SessionPlan::from_audio_tracks(profile, side_a);
+        let plan_b = SessionPlan::from_audio_tracks(profile, side_b);
+        for (label, tracks, plan) in [("A", side_a, &plan_a), ("B", side_b, &plan_b)] {
+            if !tracks.is_empty() && !plan.fits() {
+                return Err(format!(
+                    "PREP BLOCKED: SIDE {label} OVER CAPACITY BY {}S",
+                    -plan.remaining_seconds()
+                ));
+            }
+        }
+
+        let prepared_a = if side_a.is_empty() {
+            None
+        } else {
+            Some(PrepSession::prepare_side(side_a, profile)?)
+        };
+        let prepared_b = if side_b.is_empty() {
+            None
+        } else {
+            Some(PrepSession::prepare_side(side_b, profile)?)
+        };
+        let counter = TapeCounter::from_profile(profile)?;
+        let tracklist_path = write_session_tracklist(
+            &[("A", &plan_a), ("B", &plan_b)],
+            &counter,
+            &profile.tracks_folder,
+            match profile.normalization {
+                NormalizationMethod::None => "NONE",
+                NormalizationMethod::Peak => "PEAK",
+                NormalizationMethod::Lufs => "LUFS",
+            },
+            profile.target_lufs,
+        )?;
+
+        let (current, next_side) = if let Some(side_a) = prepared_a {
+            (
+                PrepSession::from_prepared(
+                    side_a,
+                    Duration::from_secs(10),
+                    "A",
+                    tracklist_path.clone(),
+                ),
+                prepared_b.map(|side_b| {
+                    PrepSession::from_prepared(
+                        side_b,
+                        Duration::from_secs(10),
+                        "B",
+                        tracklist_path.clone(),
+                    )
+                }),
+            )
+        } else if let Some(side_b) = prepared_b {
+            (
+                PrepSession::from_prepared(side_b, Duration::from_secs(10), "B", tracklist_path),
+                None,
+            )
+        } else {
+            return Err("PREP BLOCKED: SELECT TRACKS".to_owned());
+        };
+        Ok(Self {
+            current,
+            next_side,
+            awaiting_flip: false,
+        })
+    }
+
+    pub fn tick(
+        &mut self,
+        player: &mut AudioPlayer,
+        profile: &RuntimeProfile,
+    ) -> Result<TapePrepTickResult, String> {
+        if self.awaiting_flip {
+            return Ok(TapePrepTickResult::FlipRequired);
+        }
+        if self.current.tick(player, profile)? == SessionTickResult::Continuing {
+            return Ok(TapePrepTickResult::Continuing);
+        }
+        if self.next_side.is_some() {
+            self.awaiting_flip = true;
+            Ok(TapePrepTickResult::FlipRequired)
+        } else {
+            Ok(TapePrepTickResult::Complete)
+        }
+    }
+
+    pub fn advance_side(&mut self) -> bool {
+        if !self.awaiting_flip {
+            return false;
+        }
+        let Some(mut next_side) = self.next_side.take() else {
+            return false;
+        };
+        next_side.reset_countdown(Duration::from_secs(10));
+        self.current = next_side;
+        self.awaiting_flip = false;
+        true
+    }
+
+    pub fn awaiting_flip(&self) -> bool {
+        self.awaiting_flip
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.awaiting_flip && self.next_side.is_none() && self.current.is_complete()
+    }
+
+    pub fn tracklist_path(&self) -> &Path {
+        &self.current.tracklist_path
+    }
+
+    pub fn cancel(&mut self, player: &mut AudioPlayer) {
+        self.current.cancel(player);
+    }
+
+    pub fn render(
+        &self,
+        canvas: &mut Canvas<Window>,
+        ui: &AppUi,
+        profile: &RuntimeProfile,
+        player: &AudioPlayer,
+    ) -> Result<(), String> {
+        if self.awaiting_flip {
+            ui.render_flip_prompt(canvas)?;
+            return Ok(());
+        }
+        self.current.render(canvas, ui, profile, player)
     }
 }
 
@@ -408,6 +620,7 @@ mod tests {
             phase: PrepPhase::Countdown {
                 deadline: now - Duration::from_millis(1), // already expired
             },
+            side_label: "A".to_owned(),
         };
 
         let mut player = AudioPlayer::new("dummy", "dummy");
@@ -480,9 +693,70 @@ mod tests {
             phase: PrepPhase::Countdown {
                 deadline: Instant::now() + Duration::from_secs(10),
             },
+            side_label: "A".to_owned(),
         };
         let mut player = AudioPlayer::new("dummy", "dummy");
         session.cancel(&mut player);
         assert!(!player.is_playing());
+    }
+
+    #[test]
+    fn tape_session_waits_for_confirmation_before_side_b() {
+        let make_side = |label: &str, phase| PrepSession {
+            plan: SessionPlan {
+                side_capacity_seconds: 1800,
+                leader_gap_seconds: 0,
+                track_gap_seconds: 0,
+                tracks: vec![],
+            },
+            counter: TapeCounter::Linear,
+            normalized: vec![],
+            session_meters: vec![],
+            track_names: vec![],
+            tracklist_path: PathBuf::from("deck_tracklist.txt"),
+            total_seconds: 0,
+            phase,
+            side_label: label.to_owned(),
+        };
+        let now = Instant::now();
+        let mut session = TapePrepSession {
+            current: make_side("A", PrepPhase::Complete { session_start: now }),
+            next_side: Some(make_side(
+                "B",
+                PrepPhase::Countdown {
+                    deadline: now - Duration::from_secs(1),
+                },
+            )),
+            awaiting_flip: false,
+        };
+        let mut player = AudioPlayer::new("dummy", "dummy");
+        let profile = RuntimeProfile::default();
+
+        assert_eq!(
+            session.tick(&mut player, &profile).unwrap(),
+            TapePrepTickResult::FlipRequired
+        );
+        assert!(session.awaiting_flip());
+        assert_eq!(session.current.side_label, "A");
+        assert!(session.advance_side());
+        assert_eq!(session.current.side_label, "B");
+        assert!(matches!(
+            &session.current.phase,
+            PrepPhase::Countdown { deadline } if *deadline > Instant::now()
+        ));
+    }
+
+    #[test]
+    fn tape_session_validates_side_b_capacity_independently() {
+        let mut profile = RuntimeProfile::default();
+        profile.side_duration_minutes = 1;
+        let error = TapePrepSession::start_sides(
+            &[],
+            &[test_track("one.wav"), test_track("two.wav")],
+            &profile,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("SIDE B OVER CAPACITY"));
     }
 }
